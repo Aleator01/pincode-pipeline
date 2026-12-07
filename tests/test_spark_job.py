@@ -1,4 +1,4 @@
-"""End-to-end check of the Spark job on the synthetic sample (no database: --dry-run)."""
+"""End-to-end checks of the Spark job on the synthetic sample: dry run, quality gate, Hive load."""
 import json
 from pathlib import Path
 
@@ -14,20 +14,15 @@ SAMPLE = ROOT / "data" / "sample" / "india_post_sample.txt"
 CONTRACT = ROOT / "contracts" / "post_office.yaml"
 
 
-@pytest.fixture(scope="module")
-def spark():
-    from pyspark.sql import SparkSession
-
-    s = (SparkSession.builder.master("local[2]").appName("tests")
-         .config("spark.ui.enabled", "false").config("spark.log.level", "ERROR").getOrCreate())
-    yield s
-    s.stop()
+SCHEMA = ROOT / "sql" / "001_hive_schema.sql"
 
 
-def _run(tmp_path, contract=CONTRACT, run_id="t1"):
-    rc = job.main(["--input", str(SAMPLE), "--snapshot-month", "2026-12", "--run-id", run_id,
-                   "--contract", str(contract), "--report-dir", str(tmp_path), "--dry-run"])
-    report = json.loads((tmp_path / "2026-12" / f"run_summary_{run_id}.json").read_text())
+def _run(tmp_path, contract=CONTRACT, run_id="t1", month="2026-12", dry_run=True):
+    args = ["--input", str(SAMPLE), "--snapshot-month", month, "--run-id", run_id,
+            "--contract", str(contract), "--report-dir", str(tmp_path)]
+    args += ["--dry-run"] if dry_run else ["--schema", str(SCHEMA)]
+    rc = job.main(args)
+    report = json.loads((tmp_path / month / f"run_summary_{run_id}.json").read_text())
     return rc, report
 
 
@@ -54,4 +49,26 @@ def test_quality_gate_stops_the_run(spark, tmp_path):
         _run(tmp_path, contract=strict, run_id="t2")
     report = json.loads((tmp_path / "2026-12" / "run_summary_t2.json").read_text())
     assert report["quality_gates"]["passed"] is False
-    assert report["written_to_postgres"] is False
+    assert report["written_to_hive"] is False
+
+
+def test_load_into_hive_and_rerun_replaces_the_month(spark, tmp_path):
+    rc, r = _run(tmp_path, run_id="load1", dry_run=False)
+    assert rc == 0 and r["written_to_hive"] is True
+    _run(tmp_path, run_id="load2", dry_run=False)                 # same month again
+    _run(tmp_path, run_id="load3", month="2026-11", dry_run=False)
+
+    rows = {r["snapshot_month"]: (r["n"], r["runs"]) for r in spark.sql(
+        "SELECT snapshot_month, count(*) n, collect_set(run_id) runs FROM pincode.post_office GROUP BY 1").collect()}
+    assert rows == {"2026-12": (159, ["load2"]), "2026-11": (159, ["load3"])}
+
+    office = spark.sql("SELECT * FROM pincode.post_office WHERE snapshot_month='2026-12' AND office_id=22000001").first()
+    assert office["pincode"] == 682551 and office["closed_date"] is None
+    assert str(office["valid_to"]) == "9999-12-31" and office["hro_name"] is None
+    assert json.loads(office["raw_record"])["division_name"] == "Lakshadweep Division"
+
+    statuses = dict(spark.sql("SELECT status, count(*) FROM pincode.district_log "
+                              "WHERE snapshot_month='2026-12' GROUP BY 1").collect())
+    assert statuses == {"ok": 5, "api_error": 1, "unclosed": 1, "structure_issue": 1}
+    rejected = spark.sql("SELECT errors FROM pincode.rejected_office WHERE snapshot_month='2026-12'").collect()
+    assert [x["errors"] for x in rejected] == ["pincode:range[100000,999999]"]

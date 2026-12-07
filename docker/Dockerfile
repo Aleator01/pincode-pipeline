@@ -20,10 +20,4 @@ ENV SPARK_HOME=/home/airflow/.local/lib/python3.12/site-packages/pyspark \
     PYSPARK_DRIVER_PYTHON=python
 ENV PATH="${JAVA_HOME}/bin:${SPARK_HOME}/bin:${PATH}"
 
-# PostgreSQL JDBC driver for Spark
-ARG PG_JDBC_VERSION=42.7.4
-RUN test -d "${SPARK_HOME}/jars" \
- && curl -fsSL --retry 5 --retry-all-errors -o "${SPARK_HOME}/jars/postgresql-${PG_JDBC_VERSION}.jar" \
-    "https://repo1.maven.org/maven2/org/postgresql/postgresql/${PG_JDBC_VERSION}/postgresql-${PG_JDBC_VERSION}.jar"
-
 ENV PYTHONPATH=/opt/pipeline/src

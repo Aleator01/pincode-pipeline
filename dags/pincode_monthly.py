@@ -3,7 +3,10 @@
 The raw file is captured by hand (outside this pipeline) and dropped into the stage
 folder. This DAG waits for it, then parses, validates and loads it in one Spark step.
 
-    wait_for_raw_file -> prepare_run -> ensure_schema -> parse_validate_load -> archive_raw_file
+    wait_for_raw_file -> prepare_run -> parse_validate_load -> archive_raw_file
+
+The Spark step creates the Hive tables if they are missing and overwrites the
+snapshot month's partition of each one, so a rerun of a month is safe.
 
 Settings come from environment variables (see .env.example); a manual run can override
 the snapshot month and whether the file is archived afterwards.
@@ -28,7 +31,7 @@ ARCHIVE_DIR = Path(os.environ.get("PINCODE_ARCHIVE_DIR", PIPELINE_HOME / "data" 
 REPORT_DIR = Path(os.environ.get("PINCODE_REPORT_DIR", PIPELINE_HOME / "data" / "reports"))
 RAW_FILENAME = os.environ.get("PINCODE_RAW_FILENAME", "india_post_all.txt")
 CONTRACT = PIPELINE_HOME / "contracts" / "post_office.yaml"
-SQL_DIR = PIPELINE_HOME / "sql"
+HIVE_SCHEMA = PIPELINE_HOME / "sql" / "001_hive_schema.sql"
 JOB = PIPELINE_HOME / "jobs" / "parse_validate_load.py"
 
 SCHEDULE = os.environ.get("PINCODE_SCHEDULE", "0 2 1 * *")          # 02:00 on the 1st of every month
@@ -46,6 +49,9 @@ SPARK_SUBMIT = (
     " --conf spark.driver.memory=${SPARK_DRIVER_MEMORY:-1g}"
     " --conf spark.executor.memory=${SPARK_EXECUTOR_MEMORY:-1g}"
     " --conf spark.log.level=WARN"
+    " --conf spark.sql.catalogImplementation=hive"
+    " --conf spark.hadoop.hive.metastore.uris=${HIVE_METASTORE_URIS:-thrift://hive-metastore:9083}"
+    " --conf spark.sql.warehouse.dir=${PINCODE_WAREHOUSE_DIR:-file:/opt/pipeline/data/warehouse}"
 )
 
 
@@ -94,12 +100,6 @@ def pincode_monthly():
         print(info)
         return info
 
-    @task
-    def ensure_schema() -> list[str]:
-        from pincode_pipeline.db import apply_schema
-
-        return apply_schema(SQL_DIR)
-
     run = prepare_run()
 
     parse_validate_load = BashOperator(
@@ -110,6 +110,7 @@ def pincode_monthly():
             " --snapshot-month {{ ti.xcom_pull(task_ids='prepare_run')['snapshot_month'] }}"
             " --run-id {{ ti.xcom_pull(task_ids='prepare_run')['run_id'] }}"
             f" --contract {shlex.quote(str(CONTRACT))}"
+            f" --schema {shlex.quote(str(HIVE_SCHEMA))}"
             f" --report-dir {shlex.quote(str(REPORT_DIR))}"
         ),
         execution_timeout=timedelta(hours=3),
@@ -130,7 +131,7 @@ def pincode_monthly():
         print(f"archived {src} -> {dest}")
         return str(dest)
 
-    wait_for_raw_file() >> run >> ensure_schema() >> parse_validate_load >> archive_raw_file(run)
+    wait_for_raw_file() >> run >> parse_validate_load >> archive_raw_file(run)
 
 
 pincode_monthly()

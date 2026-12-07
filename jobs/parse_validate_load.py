@@ -1,10 +1,13 @@
-"""Spark job: parse the raw capture file, validate it against the data contract, load Postgres.
+"""Spark job: parse the raw capture file, validate it against the data contract, load Hive.
 
     spark-submit jobs/parse_validate_load.py \
         --input /opt/pipeline/data/stage/india_post_all.txt \
         --snapshot-month 2026-12 --run-id manual-1 \
         --contract /opt/pipeline/contracts/post_office.yaml \
+        --schema /opt/pipeline/sql/001_hive_schema.sql \
         --report-dir /opt/pipeline/data/reports
+
+Hive settings (metastore URI, warehouse dir) come from spark-submit --conf, see the DAG.
 
 One step, no intermediate layers:
   1. read the file as lines (payload lines can be many MB; Spark keeps them on the executors)
@@ -13,8 +16,9 @@ One step, no intermediate layers:
   3. parse the payload lines of closed blocks, explode the office records
   4. type and check every record against contracts/post_office.yaml
   5. check the run-level quality gates; stop here if one fails (nothing is written)
-  6. replace this snapshot month in pincode.post_office, pincode.rejected_office
-     and pincode.district_log, and write a JSON run report
+  6. create the Hive tables if needed, overwrite this snapshot month's partition of
+     pincode.post_office, pincode.rejected_office and pincode.district_log,
+     and write a JSON run report
 """
 from __future__ import annotations
 
@@ -29,7 +33,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark import StorageLevel
 
-from pincode_pipeline import db, raw_format
+from pincode_pipeline import hive, raw_format
 from pincode_pipeline.contract import load_contract
 from pincode_pipeline.spark_contract import apply_contract, unknown_keys
 
@@ -47,8 +51,9 @@ def parse_args(argv=None):
     p.add_argument("--snapshot-month", required=True, help="YYYY-MM")
     p.add_argument("--run-id", required=True)
     p.add_argument("--contract", required=True)
+    p.add_argument("--schema", help="Hive DDL file (required unless --dry-run)")
     p.add_argument("--report-dir", required=True)
-    p.add_argument("--dry-run", action="store_true", help="parse and validate, write the report, skip Postgres")
+    p.add_argument("--dry-run", action="store_true", help="parse and validate, write the report, skip Hive")
     return p.parse_args(argv)
 
 
@@ -73,7 +78,9 @@ def number_lines(heads):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    month = dt.datetime.strptime(args.snapshot_month, "%Y-%m").date()
+    month_key = dt.datetime.strptime(args.snapshot_month, "%Y-%m").strftime("%Y-%m")
+    if not args.dry_run and not args.schema:
+        raise SystemExit("--schema is required unless --dry-run")
     contract = load_contract(args.contract)
     source_file = Path(args.input).name
 
@@ -166,7 +173,7 @@ def main(argv=None) -> int:
 
     report = {
         "run_id": args.run_id,
-        "snapshot_month": month.isoformat(),
+        "snapshot_month": month_key,
         "source_file": args.input,
         "contract": {"name": contract.name, "version": contract.version},
         "lines": len(numbered),
@@ -181,12 +188,12 @@ def main(argv=None) -> int:
         "warnings": warning_counts,
         "fields_not_in_contract": unknown_counts,
         "quality_gates": {"passed": not gate_failures, "failures": gate_failures},
-        "written_to_postgres": False,
+        "written_to_hive": False,
         "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
     }
 
     def write_report():
-        out = Path(args.report_dir) / month.strftime("%Y-%m")
+        out = Path(args.report_dir) / month_key
         out.mkdir(parents=True, exist_ok=True)
         path = out / f"run_summary_{args.run_id}.json".replace(":", "-").replace("+", "-")
         path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
@@ -201,35 +208,33 @@ def main(argv=None) -> int:
         write_report()
         return 0
 
-    # 6. load (replace this month)
-    meta = [F.lit(month).alias("snapshot_month"), F.lit(args.run_id).alias("run_id"),
-            F.lit(source_file).alias("source_file")]
+    # 6. load: overwrite this month's partition of each Hive table
+    now = F.current_timestamp()
+    meta = [F.lit(args.run_id).alias("run_id"), F.lit(source_file).alias("source_file")]
     post_office = valid.select(
         *meta, "state_name", "district_name", "block_seq", "source_line_no", "record_index",
         *contract.field_names,
         F.when(F.size("warnings") > 0, F.array_join("warnings", "; ")).alias("contract_warnings"),
         F.col("record_json").alias("raw_record"),
+        now.alias("loaded_at"),
     )
     rejected_out = rejected.select(
         *meta, "state_name", "district_name", "block_seq", "source_line_no", "record_index",
         F.array_join("errors", "; ").alias("errors"), F.col("record_json").alias("raw_record"),
+        now.alias("rejected_at"),
     )
     log_df = spark.createDataFrame(log_rows, (
         "block_seq int, state_name string, district_name string, start_line long, end_line long, "
         "status string, api_error string, response_lines int, records_found int, records_loaded int, "
-        "records_rejected int, note string")).select(*meta, "*")
+        "records_rejected int, note string")).select(*meta, "*", now.alias("logged_at"))
 
-    with db.connect() as conn, conn.cursor() as cur:
-        for table in ("post_office", "rejected_office", "district_log"):
-            cur.execute(f"DELETE FROM pincode.{table} WHERE snapshot_month = %s", (month,))
-    url, props = db.jdbc_url(), db.jdbc_properties()
-    post_office.write.jdbc(url, "pincode.post_office", mode="append", properties=props)
-    rejected_out.write.jdbc(url, "pincode.rejected_office", mode="append", properties=props)
-    log_df.write.jdbc(url, "pincode.district_log", mode="append", properties=props)
+    hive.ensure_schema(spark, args.schema)
+    hive.overwrite_month(post_office, "pincode.post_office", month_key)
+    hive.overwrite_month(rejected_out, "pincode.rejected_office", month_key)
+    hive.overwrite_month(log_df, "pincode.district_log", month_key)
 
-    report["written_to_postgres"] = True
+    report["written_to_hive"] = True
     write_report()
-    spark.stop()
     return 0
 
 
