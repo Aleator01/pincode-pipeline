@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+# pipeline data stays on your machine
+data/stage/*
+data/archive/*
+data/reports/*
+!data/*/.gitkeep

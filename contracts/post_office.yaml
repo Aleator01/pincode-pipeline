@@ -1,0 +1,115 @@
+# Data contract for one post office record, as it arrives in the "data" array of a
+# district's raw response, and as it lands in pincode.post_office.
+#
+# The pipeline enforces this file on every run:
+#   * every field is cast to its type; a value that does not cast is a violation
+#   * nullable: false means the value must be present after cleaning
+#   * rules with severity "error" reject the row (it goes to pincode.rejected_office)
+#   * rules with severity "warn" only count towards the run report
+#   * fields in the source that are not listed here are kept in raw_record (jsonb)
+#     and named in the run report, so they can be added here later
+#
+# Changing a field here means changing sql/001_schema.sql too (a test checks they match).
+
+contract: post_office
+version: 1
+description: India Post office master records, one row per office per district block.
+target_table: pincode.post_office
+
+cleaning:
+  blank_strings_as_null: true      # "" and " " become NULL in typed columns (raw_record keeps the original)
+
+quality_gates:                     # checked once per run, before anything is written
+  min_records: 1                   # fail if fewer valid rows than this
+  max_rejected_ratio: 0.01         # fail if more than 1% of rows break an error rule
+  fail_on_unclosed_blocks: false   # unclosed districts are always logged and never loaded; true also fails the run
+
+fields:
+  - {name: office_id,               type: bigint,  nullable: false, description: Office identifier}
+  - name: office_name
+    type: string
+    nullable: false
+    rules:
+      - {check: max_length, value: 200, severity: error}
+  - {name: office_type_id,          type: int}
+  - name: office_type_code
+    type: string
+    rules:
+      - {check: regex, pattern: '^[A-Z]{2,5}$', severity: warn, description: Short upper-case code such as HO, SPO, BO}
+  - name: office_type_desc
+    type: string
+  - name: email_id
+    type: string
+    rules:
+      - {check: regex, pattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$', severity: warn, description: Looks like an email address}
+  - name: pincode
+    type: int
+    nullable: false
+    rules:
+      - {check: range, min: 100000, max: 999999, severity: error, description: Six-digit pincode}
+  - name: contact_number
+    type: string
+    rules:
+      - {check: regex, pattern: '^[0-9+\- ]{6,20}$', severity: warn, description: Digits only, 6 to 20 long}
+  - {name: reporting_office_id,     type: bigint}
+  - {name: reporting_office_name,   type: string}
+  - name: office_status_id
+    type: int
+  - {name: csi_facility_id,         type: string}
+  - name: closed_date
+    type: date
+    null_values: ["0001-01-01T00:00:00Z"]     # the source's way of saying "not closed"
+  - {name: supported_document_path, type: string}
+  - {name: admin_flag,              type: boolean}
+  - {name: sol_id,                  type: string}
+  - {name: pli_id,                  type: string}
+  - {name: gstn_code,               type: string}
+  - {name: pao_code,                type: string}
+  - {name: pao_office_id,           type: string}
+  - {name: pao_office_name,         type: string}
+  - {name: atm_id,                  type: string}
+  - {name: qr_terminal_id,          type: string}
+  - {name: weg_code,                type: string}
+  - {name: office_level,            type: string}
+  - {name: dac,                     type: string}
+  - {name: working_days,            type: string}
+  - name: working_hours_from
+    type: string
+    rules:
+      - {check: regex, pattern: '^\d{2}:\d{2}(:\d{2})?$', severity: warn, description: HH:MM or HH:MM:SS}
+  - name: working_hours_to
+    type: string
+    rules:
+      - {check: regex, pattern: '^\d{2}:\d{2}(:\d{2})?$', severity: warn, description: HH:MM or HH:MM:SS}
+  - name: valid_from
+    type: date
+    null_values: ["0001-01-01T00:00:00Z"]
+  - name: valid_to
+    type: date
+    null_values: ["0001-01-01T00:00:00Z"]
+  - {name: remarks,                 type: string}
+  - {name: approval_status,         type: string}
+  - {name: approved_by,             type: string}
+  - {name: created_by,              type: string}
+  - name: created_date
+    type: date
+    null_values: ["0001-01-01T00:00:00Z"]
+  - {name: sub_division_name,       type: string}
+  - {name: sub_division_office_id,  type: bigint}
+  - {name: ho_id,                   type: bigint}
+  - {name: ho_name,                 type: string}
+  - {name: hro_id,                  type: bigint}
+  - {name: hro_name,                type: string}
+  - {name: so_id,                   type: bigint}
+  - {name: so_name,                 type: string}
+  - {name: sro_id,                  type: bigint}
+  - {name: sro_name,                type: string}
+  - {name: bo_id,                   type: bigint}
+  - {name: bo_name,                 type: string}
+  - {name: accounting_office_id,    type: bigint}
+  - {name: accounting_office_name,  type: string}
+  - {name: ddo_code,                type: string}
+  - {name: ddo_office_id,           type: bigint}
+  - {name: ddo_office_name,         type: string}
+  - {name: head_of_the_office,      type: string}
+  - {name: urban_rural,             type: string}
