@@ -9,7 +9,7 @@
 #   * fields in the source that are not listed here are kept in raw_record (jsonb)
 #     and named in the run report, so they can be added here later
 #
-# Changing a field here means changing sql/001_schema.sql too (a test checks they match).
+# Changing a field here means changing sql/001_hive_schema.sql too (a test checks they match).
 
 contract: post_office
 version: 1

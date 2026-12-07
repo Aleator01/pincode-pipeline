@@ -5,7 +5,7 @@ can run it on their own machine with Docker.
 
 The raw file is captured by hand outside this pipeline and dropped into `data/stage/`.
 From there the pipeline is one step: Spark parses the file, checks every record against a
-data contract, and loads Postgres. Airflow schedules it once a month.
+data contract, and loads Hive tables. Airflow schedules it once a month.
 
 ```
 data/stage/india_post_all.txt
@@ -14,27 +14,36 @@ data/stage/india_post_all.txt
   Spark: parse → validate against contracts/post_office.yaml → load
         │
         ▼
-Postgres  pincode.post_office       the target table
-          pincode.district_log      one row per district block: ok / api_error / unclosed ...
-          pincode.rejected_office   records that broke an error rule, with the reasons
+Hive  pincode.post_office       the target table
+      pincode.district_log      one row per district block: ok / api_error / unclosed ...
+      pincode.rejected_office   records that broke an error rule, with the reasons
+      (Parquet files in data/warehouse/, partitioned by snapshot_month)
 data/reports/<YYYY-MM>/run_summary_<run>.json
 ```
 
 ## Stack
 
-| Service | What it is | URL on your machine |
+| Service | What it is | On your machine |
 |---|---|---|
 | `airflow-apiserver`, `airflow-scheduler`, `airflow-dag-processor` | Airflow 3.1 (LocalExecutor) | http://localhost:8080 |
 | `spark-master`, `spark-worker` | Spark 4.0 standalone cluster | http://localhost:8081 |
-| `postgres` | Postgres 16: Airflow metadata db + `pincode` target db | `localhost:5433` |
+| `hive-metastore` | Hive 3.1 metastore: the catalog of databases, tables, partitions | `thrift://hive-metastore:9083` (inside Docker) |
+| `hiveserver2` | Hive 3.1 HiveServer2, to query the tables with SQL | `jdbc:hive2://localhost:10000`, UI http://localhost:10002 |
+| `postgres` | Postgres 16, only as the backing database for Airflow and the Hive metastore | inside Docker only |
+
+Table data lives as Parquet files under `data/warehouse/` on your machine, so it survives
+`docker compose down -v`; the catalog (which tables and partitions exist) lives in Postgres.
 
 All Airflow and Spark services use one image (`docker/Dockerfile`), so the Spark driver
 (which runs inside the Airflow scheduler) and the executors always have the same Java,
-Python and Spark versions. It builds on amd64 and arm64 (Apple Silicon).
+Python and Spark versions. The Hive services use `docker/hive/Dockerfile`.
+
+Why Hive 3.1 and not 4: Spark's built-in Hive client (2.3) speaks the metastore API that
+Hive 3.1 serves; Hive 4 metastores dropped calls it still uses, and the load fails.
 
 ## Quick start
 
-Needs Docker with Compose v2 and about 4 GB of free memory for Docker.
+Needs Docker with Compose v2 and about 6 GB of free memory for Docker.
 
 ```bash
 git clone https://github.com/Aleator01/pincode-pipeline.git
@@ -62,13 +71,18 @@ or trigger it yourself: in the UI press ▶ on `pincode_monthly`, or
 docker compose exec airflow-scheduler airflow dags trigger pincode_monthly
 ```
 
-Then look at the result:
+Then query the result with Hive:
 
 ```bash
-docker compose exec postgres psql -U pincode -d pincode -c \
-  "select status, count(*) from pincode.district_log group by 1"
+docker compose exec hiveserver2 beeline -u jdbc:hive2://localhost:10000/ -e "
+  show partitions pincode.post_office;
+  select status, count(*) from pincode.district_log group by status;
+  select office_id, office_name, pincode, district_name from pincode.post_office limit 5;"
 cat data/reports/*/run_summary_*.json
 ```
+
+Any JDBC client (DBeaver, etc.) can connect to `jdbc:hive2://localhost:10000/` too.
+HiveServer2 takes a minute or two to accept connections after `docker compose up`.
 
 The sample is made up (no real contact data) and is built to exercise the edge cases:
 an empty district with an `api_error`, the same offices under two districts, a district
@@ -84,12 +98,12 @@ district that was never closed. `scripts/make_sample.py` regenerates it.
    It only takes the file once it has not changed for a minute, so a slow copy is not read half-written.
 3. After a successful load the file moves to `data/archive/<YYYY-MM>/`.
 
-Each run loads one **snapshot month** (the month of the run, in the DAG's timezone).
-Re-running a month replaces that month's rows in all three tables, so reruns are safe.
-A manual run can set `snapshot_month` (`YYYY-MM`) and turn off `archive_after_load`
-in the trigger form.
+Each run loads one **snapshot month** (`YYYY-MM`, the month of the run in the DAG's timezone),
+which is the partition `snapshot_month=YYYY-MM` of every table. Re-running a month overwrites
+that partition in all three tables, so reruns are safe; other months are untouched.
+A manual run can set `snapshot_month` and turn off `archive_after_load` in the trigger form.
 
-DAG: `wait_for_raw_file → prepare_run → ensure_schema → parse_validate_load → archive_raw_file`
+DAG: `wait_for_raw_file → prepare_run → parse_validate_load → archive_raw_file`
 
 ## The raw file format
 
@@ -133,21 +147,27 @@ that mean null (for example `0001-01-01T00:00:00Z` for "not closed"), and rules:
   `office_name`, `pincode`), or a broken `error` rule **rejects the record** into
   `pincode.rejected_office` with the reasons (for example `pincode:range[100000,999999]`).
 * A broken `warn` rule keeps the record and is noted in `contract_warnings` and the run report.
-* Fields in the source that the contract does not list are kept in `raw_record` (jsonb)
-  and counted under `fields_not_in_contract` in the run report, so you can promote them later.
+* Fields in the source that the contract does not list are kept in `raw_record` (the full
+  record as JSON) and counted under `fields_not_in_contract` in the run report, so you can
+  promote them later.
 * **Quality gates** (`quality_gates:` in the contract) are checked before anything is written:
   at least `min_records` valid rows, at most `max_rejected_ratio` rejected (1% by default), and
   optionally fail when any district is unclosed. A failed gate fails the Airflow task, writes
-  the report, and leaves the database untouched.
+  the report, and leaves the tables untouched.
 
-The table schema is explicit in `sql/001_schema.sql`. A test fails if the contract and the
-`pincode.post_office` columns drift apart, so change both together.
+Hive does not enforce NOT NULL or CHECK constraints, so the contract is where those rules live.
 
-## Tables
+## Schema
 
-`pincode.post_office`: one row per office record per district block per snapshot month.
-Columns: `snapshot_month`, `run_id`, `source_file`, `state_name`, `district_name`, `block_seq`,
-`source_line_no`, `record_index`, the contract fields, `contract_warnings`, `raw_record`, `loaded_at`.
+The Hive DDL is explicit in `sql/001_hive_schema.sql`; the Spark job runs it (it is
+re-runnable) before each load. All three tables are `EXTERNAL`, `STORED AS PARQUET`,
+`PARTITIONED BY (snapshot_month STRING)`, under `data/warehouse/pincode.db/`. Being external,
+dropping a table keeps its files. A test fails if the contract and the `pincode.post_office`
+columns drift apart, so change both together.
+
+`pincode.post_office`: one row per office record per district block. Columns: `run_id`,
+`source_file`, `state_name`, `district_name`, `block_seq`, `source_line_no`, `record_index`,
+the contract fields, `contract_warnings`, `raw_record`, `loaded_at`, partition `snapshot_month`.
 
 `pincode.district_log`: one row per district block (`status` is `ok`, `api_error`, `no_payload`,
 `unclosed`) plus one row per `structure_issue`, with line numbers, the api error text and
@@ -155,12 +175,11 @@ record counts (found / loaded / rejected).
 
 `pincode.rejected_office`: rejected records with their reasons and the raw record text.
 
-Connect from your machine with `psql -h localhost -p 5433 -U pincode pincode` (password from `.env`).
-
 ## Configuration
 
-Everything is in `.env` (see `.env.example`): logins and database names, the cron schedule and
-timezone, the raw file name, how long to wait for the file, and Spark worker/driver/executor memory.
+Everything is in `.env` (see `.env.example`): logins and metadata database names, the cron
+schedule and timezone, the raw file name, how long to wait for the file, and Spark
+worker/driver/executor memory.
 
 ## Tests
 
@@ -170,19 +189,21 @@ docker compose run --rm --no-deps -v ./tests:/opt/pipeline/tests -w /opt/pipelin
 ```
 
 They cover the block parser (truncated files, stray lines, CRLF/BOM, names with quotes),
-the contract loader, the contract ↔ table schema match, and a Spark dry run of the sample,
-including a quality gate that stops the run.
+the contract loader, the contract ↔ Hive schema match, a Spark dry run of the sample, a
+quality gate that stops the run, and a real load into Hive tables (with a throwaway local
+metastore) including a rerun that replaces the month.
 
 ## Layout
 
 ```
 dags/pincode_monthly.py          Airflow DAG
 jobs/parse_validate_load.py      the Spark job (runnable on its own with spark-submit, has --dry-run)
-src/pincode_pipeline/            parser, contract loader, contract → Spark expressions, db helpers
+src/pincode_pipeline/            parser, contract loader, contract → Spark expressions, Hive helpers
 contracts/post_office.yaml       the data contract
-sql/001_schema.sql               target schema (re-runnable)
-docker/                          image and Postgres init script
+sql/001_hive_schema.sql          Hive schema (re-runnable)
+docker/                          pipeline image, Hive image, Postgres init script
 data/stage|archive|reports       your data (git-ignored); data/sample has the synthetic file
+data/warehouse                   Hive table files (git-ignored)
 scripts/make_sample.py           regenerates the sample
 tests/
 ```
@@ -195,4 +216,6 @@ tests/
   have been unchanged for 60 seconds.
 * **Quality gate failed**: read `data/reports/<month>/run_summary_*.json`; `rejection_reasons`
   says which rules failed and how often. Fix the contract or the data, then clear the task in Airflow.
-* **Start over**: `docker compose down -v` removes the containers and the Postgres volume.
+* **beeline: connection refused**: HiveServer2 is still starting; give it a minute.
+* **Start over**: `docker compose down -v` removes the containers and the metadata database.
+  Also delete `data/warehouse/pincode.db` if you want the table files gone.

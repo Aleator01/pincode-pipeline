@@ -6,4 +6,5 @@ __pycache__/
 data/stage/*
 data/archive/*
 data/reports/*
+data/warehouse/*
 !data/*/.gitkeep

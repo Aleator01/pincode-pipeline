@@ -1,6 +1,8 @@
-# Local, self-contained stack: Postgres + Spark standalone (1 master, 1 worker) + Airflow 3.
+# Local, self-contained stack: Hive 3.1 (metastore + HiveServer2) + Spark standalone
+# (1 master, 1 worker) + Airflow 3, with Postgres holding the Hive and Airflow metadata.
 #   cp .env.example .env && docker compose up -d --build
 # Airflow UI: http://localhost:8080   Spark UI: http://localhost:8081
+# HiveServer2: jdbc:hive2://localhost:10000   HiveServer2 UI: http://localhost:10002
 
 x-pipeline-image: &pipeline-image
   image: pincode-pipeline:local
@@ -8,6 +10,12 @@ x-pipeline-image: &pipeline-image
     context: .
     dockerfile: docker/Dockerfile
   user: "${AIRFLOW_UID:-50000}:0"
+
+x-hive-image: &hive-image
+  image: pincode-hive:local
+  build:
+    context: .
+    dockerfile: docker/hive/Dockerfile
 
 x-pipeline-volumes: &pipeline-volumes
   - ./dags:/opt/pipeline/dags:ro
@@ -36,11 +44,8 @@ x-airflow-env: &airflow-env
   PINCODE_RAW_FILENAME: ${PINCODE_RAW_FILENAME:-india_post_all.txt}
   PINCODE_WAIT_FOR_FILE_DAYS: ${PINCODE_WAIT_FOR_FILE_DAYS:-7}
   PINCODE_POKE_SECONDS: ${PINCODE_POKE_SECONDS:-600}
-  PINCODE_DB_HOST: postgres
-  PINCODE_DB_PORT: "5432"
-  PINCODE_DB_NAME: ${PINCODE_DB_NAME:-pincode}
-  PINCODE_DB_USER: ${PINCODE_DB_USER:-pincode}
-  PINCODE_DB_PASSWORD: ${PINCODE_DB_PASSWORD:-pincode}
+  HIVE_METASTORE_URIS: thrift://hive-metastore:9083
+  PINCODE_WAREHOUSE_DIR: file:/opt/pipeline/data/warehouse
   SPARK_MASTER_URL: spark://spark-master:7077
   SPARK_DRIVER_HOST: airflow-scheduler
   SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-1g}
@@ -59,18 +64,61 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-airflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow}
       POSTGRES_DB: ${POSTGRES_DB:-airflow}
-      PINCODE_DB_NAME: ${PINCODE_DB_NAME:-pincode}
-      PINCODE_DB_USER: ${PINCODE_DB_USER:-pincode}
-      PINCODE_DB_PASSWORD: ${PINCODE_DB_PASSWORD:-pincode}
+      HIVE_METASTORE_DB: ${HIVE_METASTORE_DB:-metastore}
+      HIVE_METASTORE_DB_USER: ${HIVE_METASTORE_DB_USER:-hive}
+      HIVE_METASTORE_DB_PASSWORD: ${HIVE_METASTORE_DB_PASSWORD:-hive}
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./docker/postgres:/docker-entrypoint-initdb.d:ro
-    ports:
-      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       retries: 20
+    restart: unless-stopped
+
+  # Hive metastore: the catalog of databases, tables and partitions, stored in Postgres.
+  # Table data lives as Parquet files in ./data/warehouse.
+  hive-metastore:
+    <<: *hive-image
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: postgres
+      SERVICE_OPTS: >-
+        -Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver
+        -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://postgres:5432/${HIVE_METASTORE_DB:-metastore}
+        -Djavax.jdo.option.ConnectionUserName=${HIVE_METASTORE_DB_USER:-hive}
+        -Djavax.jdo.option.ConnectionPassword=${HIVE_METASTORE_DB_PASSWORD:-hive}
+        -Dhive.metastore.warehouse.dir=file:/opt/pipeline/data/warehouse
+        -Dhive.metastore.warehouse.external.dir=file:/opt/pipeline/data/warehouse
+    volumes:
+      - ./data/warehouse:/opt/pipeline/data/warehouse
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/9083'"]
+      interval: 10s
+      start_period: 60s
+      retries: 30
+    restart: unless-stopped
+
+  # HiveServer2: query the tables with beeline or any JDBC client.
+  hiveserver2:
+    <<: *hive-image
+    environment:
+      SERVICE_NAME: hiveserver2
+      IS_RESUME: "true"
+      SERVICE_OPTS: >-
+        -Dhive.metastore.uris=thrift://hive-metastore:9083
+        -Dhive.server2.enable.doAs=false
+    volumes:
+      - ./data/warehouse:/opt/pipeline/data/warehouse
+    ports:
+      - "127.0.0.1:10000:10000"
+      - "127.0.0.1:10002:10002"
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
     restart: unless-stopped
 
   spark-master:
@@ -88,7 +136,10 @@ services:
       SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
     volumes: *pipeline-volumes
     depends_on:
-      - spark-master
+      spark-master:
+        condition: service_started
+      hive-metastore:
+        condition: service_healthy
     restart: unless-stopped
 
   airflow-init:
@@ -119,6 +170,8 @@ services:
         condition: service_completed_successfully
       spark-master:
         condition: service_started
+      hive-metastore:
+        condition: service_healthy
 
   airflow-dag-processor:
     <<: *airflow-common
@@ -129,3 +182,8 @@ services:
 
 volumes:
   postgres-data:
+
+networks:
+  default:
+    # no underscore: Hive turns container hostnames into thrift URIs, which reject "_"
+    name: pincode-net
